@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Will you be my Valentine?</title>
+    <style>
+        body {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #ffdeeb; /* Matches the video's pink background */
+            font-family: sans-serif;
+        }
+        .card {
+            background: white;
+            padding: 30px;
+            border-radius: 20px;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.1);
+            text-align: center;
+            width: 350px;
+            position: relative;
+        }
+        img { width: 120px; margin-bottom: 15px; }
+        h1 { font-size: 1.5rem; color: #333; }
+        .btn-container {
+            display: flex;
+            justify-content: center;
+            gap: 15px;
+            margin-top: 20px;
+            height: 50px;
+        }
+        button {
+            padding: 10px 25px;
+            border: none;
+            border-radius: 20px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        #yesBtn { background-color: #e91e63; color: white; }
+        #noBtn { 
+            background-color: #eee; 
+            color: #444; 
+            position: absolute; /* Allows it to jump around the card */
+        }
+        .hint { font-size: 0.8rem; color: #888; margin-top: 15px; }
+    </style>
+</head>
+<body>
+
+    <div class="card" id="mainCard">
+        <img src="https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExNHJueGZueXF4eXF4eXF4eXF4eXF4eXF4eXF4eXF4eXF4eXF4ZSZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9cw/MDJ9IbxxvDUQM/giphy.gif">
+        <h1>Rush, Will you pick up the call? Or Call back?</h1>
+        <div class="btn-container">
+            <button id="yesBtn" onclick="celebrate()">Yes</button>
+            <button id="noBtn">No</button>
+        </div>
+        <p class="hint">"No" seems a bit shy 😉</p>
+    </div>
+
+    <script>
+        const noBtn = document.getElementById('noBtn');
+        const card = document.getElementById('mainCard');
+
+        noBtn.addEventListener('mouseover', () => {
+            const maxX = card.clientWidth - noBtn.clientWidth;
+            const maxY = card.clientHeight - noBtn.clientHeight;
+            noBtn.style.left = Math.random() * maxX + 'px';
+            noBtn.style.top = Math.random() * maxY + 'px';
+        });
+
+        function celebrate() {
+            document.getElementById('mainCard').innerHTML = `
+                <h1>YAY! 🎉</h1>
+                <img src="https://media.giphy.com/media/26tOZ42Mg6pbTUPHW/giphy.gif" style="width:100%">
+            `;
+        }
+    </script>
+</body>
+</html>
