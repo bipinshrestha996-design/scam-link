@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Crushing Tube</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hint {
+    position: fixed; bottom: 14px; left: 0; right: 0; text-align: center;
+    color: #555; font: 13px system-ui, sans-serif; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">tap / click to speed up the arm</div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, S, cx, cy, dpr;
+
+function resize() {
+  dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  S = Math.min(W, H) * 0.45;        // 1 world unit = outer ring radius
+  cx = W / 2; cy = H / 2;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---- world parameters (units of outer radius) ----
+const TAU = Math.PI * 2;
+const OUTER = 1.0;
+const REST_GAP = 0.09;      // open tube width
+const MIN_GAP = 0.012;      // fully crushed width
+const ROLLER_R = 0.032;
+const CAP_R = 0.034;
+const N = 720;              // samples of the flexible inner wall
+const gap = new Float32Array(N).fill(REST_GAP);
+
+// Tube spans from angle TUBE_START clockwise to TUBE_END, then the tail curls inward.
+// Angles: 0 = up, increasing clockwise.
+let armAngle = 0.35;
+let armSpeed = 1.2;          // rad/s
+let boost = 0;
+let capAngle = armAngle + 0.4;
+let capVel = 0;
+const trail = [];
+
+function wrap(a) { a %= TAU; return a < 0 ? a + TAU : a; }
+function angDiff(a, b) { // signed shortest a - b
+  let d = (a - b) % TAU;
+  if (d > Math.PI) d -= TAU;
+  if (d < -Math.PI) d += TAU;
+  return d;
+}
+function polar(a, r) { // world angle/radius -> screen
+  return [cx + Math.sin(a) * r * S, cy - Math.cos(a) * r * S];
+}
+function gapAt(a) {
+  const f = wrap(a) / TAU * N;
+  const i = Math.floor(f) % N, j = (i + 1) % N, t = f - Math.floor(f);
+  return gap[i] * (1 - t) + gap[j] * t;
+}
+
+canvas.addEventListener('pointerdown', () => { boost = 6; });
+
+// ---- simulation ----
+function step(dt) {
+  // Arm speed: slow steady push with periodic surges, plus user boost.
+  const t = performance.now() / 1000;
+  const base = 1.1 + 0.9 * Math.max(0, Math.sin(t * 0.7)) ** 3;
+  boost *= Math.exp(-dt * 1.5);
+  armSpeed = base + boost;
+  armAngle = wrap(armAngle + armSpeed * dt);
+
+  // Inner wall: elastic recovery, crushed near the roller.
+  const width = 0.28; // angular half-width of the pinch
+  for (let i = 0; i < N; i++) {
+    const a = i / N * TAU;
+    gap[i] += (REST_GAP - gap[i]) * (1 - Math.exp(-dt * 1.6));
+    const d = angDiff(a, armAngle);
+    if (Math.abs(d) < width) {
+      const k = 0.5 + 0.5 * Math.cos(Math.PI * d / width); // 1 at roller
+      const target = REST_GAP - (REST_GAP - MIN_GAP) * k;
+      if (gap[i] > target) gap[i] = target;
+    }
+  }
+
+  // Capsule: slides with friction, pushed by the pinch front.
+  capVel *= Math.exp(-dt * 0.9);
+  capAngle = wrap(capAngle + capVel * dt);
+  const contact = 0.2;
+  const ahead = wrap(capAngle - armAngle);
+  if (ahead < contact) {               // roller caught up: push
+    capAngle = wrap(armAngle + contact);
+    capVel = Math.max(capVel, armSpeed * 1.25);
+  } else if (ahead > TAU - 0.05) {     // numerical safety
+    capAngle = wrap(armAngle + contact);
+  }
+
+  trail.push(capAngle);
+  if (trail.length > 26) trail.shift();
+}
+
+// ---- drawing ----
+function strokeCircle(r, w) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * S, 0, TAU);
+  ctx.lineWidth = w; ctx.strokeStyle = '#fff'; ctx.stroke();
+}
+
+function drawInnerWall() {
+  // One continuous flexible wall: ~0.9 lap hugging the ring, then a tail
+  // that keeps going clockwise and curls in toward the middle.
+  const lw = Math.max(2, S * 0.008);
+  const wallStart = 0.66 * TAU, wallLap = 0.9 * TAU, tailLen = 0.6 * TAU;
+  const steps = 700, tailSteps = 260;
+  ctx.beginPath();
+  for (let s = 0; s <= steps; s++) {
+    const a = wallStart + (s / steps) * wallLap;
+    const [x, y] = polar(a, OUTER - gapAt(a));
+    s ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  }
+  const endA = wallStart + wallLap, endR = OUTER - gapAt(endA);
+  for (let s = 1; s <= tailSteps; s++) {
+    const u = s / tailSteps;
+    const a = endA + u * tailLen;
+    const r = endR - (OUTER - REST_GAP - 0.5) * (u * u * (3 - 2 * u)) - (endR - (OUTER - REST_GAP)) * u;
+    const [x, y] = polar(a, r);
+    ctx.lineTo(x, y);
+  }
+  ctx.lineWidth = lw; ctx.strokeStyle = '#fff'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.stroke();
+}
+
+function drawArm() {
+  const tipR = OUTER - gapAt(armAngle) - ROLLER_R - 0.004;
+  const [px, py] = polar(0, 0);
+  const [tx, ty] = polar(armAngle, tipR);
+  const w = S * 0.045;
+
+  // bar
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#5c5f66'; ctx.lineWidth = w + 3;
+  ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(tx, ty); ctx.stroke();
+  const g = ctx.createLinearGradient(
+    px - Math.cos(armAngle) * w, py - Math.sin(armAngle) * w,
+    px + Math.cos(armAngle) * w, py + Math.sin(armAngle) * w);
+  ctx.strokeStyle = '#b9bcc3'; ctx.lineWidth = w;
+  ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(tx, ty); ctx.stroke();
+
+  // rivets
+  ctx.fillStyle = '#6d7078';
+  for (let k = 1; k <= 4; k++) {
+    const [rx, ry] = polar(armAngle, tipR * (0.2 + k * 0.19));
+    ctx.beginPath(); ctx.arc(rx, ry, w * 0.12, 0, TAU); ctx.fill();
+  }
+  // pivot
+  ctx.fillStyle = '#8a8d94';
+  ctx.beginPath(); ctx.arc(px, py, w * 0.85, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#d9dbe0';
+  ctx.beginPath(); ctx.arc(px, py, w * 0.32, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  // red roller at the tip
+  const [bx, by] = polar(armAngle + 0.035, tipR + ROLLER_R * 0.4);
+  const rg = ctx.createRadialGradient(bx - 4, by - 4, 1, bx, by, ROLLER_R * S);
+  rg.addColorStop(0, '#ff8a7a'); rg.addColorStop(1, '#d9241a');
+  ctx.fillStyle = rg;
+  ctx.beginPath(); ctx.arc(bx, by, ROLLER_R * S, 0, TAU); ctx.fill();
+}
+
+function drawCapsule() {
+  const r = OUTER - gapAt(capAngle) / 2;
+  // trail
+  for (let i = 0; i < trail.length - 1; i++) {
+    const a0 = trail[i], a1 = trail[i + 1];
+    if (Math.abs(angDiff(a1, a0)) > 0.5) continue;
+    const [x0, y0] = polar(a0, OUTER - gapAt(a0) / 2);
+    const [x1, y1] = polar(a1, OUTER - gapAt(a1) / 2);
+    const f = i / trail.length;
+    ctx.strokeStyle = `rgba(255,255,255,${0.55 * f})`;
+    ctx.lineWidth = CAP_R * S * 1.4 * f;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+  }
+  const [x, y] = polar(capAngle, r);
+  ctx.fillStyle = '#9a9da4';
+  ctx.beginPath(); ctx.arc(x, y, CAP_R * S, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#3a3c41';
+  ctx.beginPath(); ctx.arc(x, y, CAP_R * S * 0.35, 0, TAU); ctx.fill();
+}
+
+let last = performance.now();
+function frame(now) {
+  let dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  // substeps for stable contact
+  for (let i = 0; i < 4; i++) step(dt / 4);
+
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  strokeCircle(OUTER, Math.max(2, S * 0.008));
+  drawInnerWall();
+  drawCapsule();
+  drawArm();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
