@@ -52,6 +52,21 @@ const HUE_STEP = 37;
 
 let time = 0;
 let balls = [];
+// ending: once the drum is full it cracks, then bursts
+let phase = 'run', crackT = 0, shake = 0, flash = 0;
+const CRACK_TIME = 1.8;
+const frags = [];
+const cracks = [0.35, 1.55, 2.5, 3.6, 4.75, 5.7].map(a => {
+  // a jagged split straight across the rim, plus a branch running along it
+  const lines = [[]];
+  for (let k = 0; k <= 8; k++) lines[0].push([a + (Math.random() - 0.5) * 0.03, 0.995 + k * 0.009]);
+  for (const dir of [-1, 1]) {
+    const br = []; let ang = a, rad = 1.03;
+    for (let k = 0; k <= 7; k++) { br.push([ang, rad]); ang += dir * 0.022; rad += (Math.random() - 0.5) * 0.018; }
+    lines.push(br);
+  }
+  return { lines, at: Math.random() * 0.6 };
+});
 const flashes = [];
 function addBall(x, y, vx, vy, hue, ghost) {
   balls.push({ x, y, vx, vy, hue, ghost: ghost || 0 });
@@ -88,6 +103,50 @@ function click(gain, pitch) {
     o.connect(g).connect(out); o.start(t); o.stop(t + tau * 7 + 0.01);
   });
 }
+// one-off effects (no rate limit): 'crack' snaps and the final 'burst'
+function sfx(kind, gain) {
+  window.__sfx.push([time, gain, 1, kind]);
+  if (!actx) return;
+  const t = actx.currentTime;
+  const out = actx.createGain(); out.gain.value = gain * 0.6; out.connect(actx.destination);
+  const n = actx.createBufferSource(), hp = actx.createBiquadFilter();
+  n.buffer = noiseBuf; hp.type = 'highpass'; hp.frequency.value = kind === 'crack' ? 4000 : 300;
+  n.connect(hp).connect(out); n.start(t);
+  const modes = kind === 'crack' ? [[3200, 0.5, 0.03], [5100, 0.3, 0.02]]
+    : [[55, 1.2, 0.18], [523, 0.6, 0.9], [1187, 0.45, 0.7], [1934, 0.35, 0.55], [2871, 0.25, 0.4], [3960, 0.18, 0.3]];
+  for (const [f, a, tau] of modes) {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = f;
+    g.gain.setValueAtTime(a, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + tau * 6);
+    o.connect(g).connect(out); o.start(t); o.stop(t + tau * 6 + 0.02);
+  }
+}
+
+function burst() {
+  phase = 'burst';
+  window.__burstT = time;
+  flash = 1; shake = 1;
+  sfx('burst', 1);
+  for (const b of balls) {
+    const d = Math.hypot(b.x, b.y) || 1;
+    const sp = (1.0 + Math.random() * 1.8) * (0.5 + d);
+    b.vx += b.x / d * sp + (Math.random() - 0.5) * 0.4;
+    b.vy += b.y / d * sp + 0.5 + Math.random() * 0.5;
+    b.ghost = 0;
+  }
+  // the rim breaks into pieces along the cracks plus a few extra breaks
+  const cuts = cracks.map(c => c.lines[0][0][0]).concat([0.95, 2.05, 3.05, 4.2, 5.25, 6.1]).sort((a, b) => a - b);
+  for (let i = 0; i < cuts.length; i++) {
+    const a0 = cuts[i], a1 = i + 1 < cuts.length ? cuts[i + 1] : cuts[0] + TAU;
+    const mid = (a0 + a1) / 2, sp = 1.4 + Math.random() * 1.4;
+    // canvas angles run clockwise from +x; world mid-angle direction for travel
+    const wx = Math.cos(mid), wy = -Math.sin(mid);
+    frags.push({ a0, a1, mx: wx * 1.03, my: wy * 1.03, ox: 0, oy: 0,
+                 vx: wx * sp, vy: wy * sp + 0.8, rot: 0, rv: (Math.random() - 0.5) * 7 });
+  }
+}
+
 canvas.addEventListener('pointerdown', () => { initAudio(); hint.style.display = 'none'; });
 
 // ---- arms ----
@@ -179,9 +238,9 @@ function step(dt) {
 
   const crushed = [];
   for (const b of balls) {
-    // drum wall
+    // drum wall (gone once it bursts)
     const d = Math.hypot(b.x, b.y);
-    if (d > 1 - R) {
+    if (phase !== 'burst' && d > 1 - R) {
       const nx = b.x / d, ny = b.y / d;
       b.x = nx * (1 - R); b.y = ny * (1 - R);
       const vn = b.vx * nx + b.vy * ny;
@@ -223,6 +282,25 @@ function step(dt) {
         touch[0][0] * touch[1][0] + touch[0][1] * touch[1][1] < -0.2)) crushed.push(b);
   }
   for (const b of crushed) pop(b);
+
+  if (phase === 'run' && balls.length >= MAX_BALLS) phase = 'crack';
+  if (phase === 'crack') {
+    crackT += dt;
+    shake = 0.15 + 0.5 * crackT / CRACK_TIME;
+    for (const c of cracks)
+      if (!c.snapped && crackT / CRACK_TIME > c.at) { c.snapped = true; sfx('crack', 0.6); }
+    if (Math.random() < dt * 6) sfx('crack', 0.25 + Math.random() * 0.2);
+    if (crackT >= CRACK_TIME) burst();
+  }
+  if (phase === 'burst') {
+    shake *= Math.exp(-dt * 5);
+    flash *= Math.exp(-dt * 6);
+    for (const f of frags) {
+      f.vy -= G * dt; f.ox += f.vx * dt; f.oy += f.vy * dt; f.rot += f.rv * dt;
+    }
+    if (balls.some(b => b.y < -4 || Math.abs(b.x) > 4))
+      balls = balls.filter(b => b.y > -4 && Math.abs(b.x) < 4);
+  }
   for (const f of flashes) f.life -= dt * 4;
   for (let i = flashes.length - 1; i >= 0; i--) if (flashes[i].life <= 0) flashes.splice(i, 1);
 }
@@ -265,14 +343,63 @@ function drawDrum() {
   const bg = ctx.createRadialGradient(cx, cy, S * 0.2, cx, cy, Math.max(W, H) * 0.8);
   bg.addColorStop(0, '#16181c'); bg.addColorStop(1, '#060708');
   ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
-  // drum floor
+  // drum floor (gone once the drum bursts)
+  if (phase === 'burst') return;
   const fl = ctx.createRadialGradient(cx, cy - S * 0.3, S * 0.1, cx, cy, S);
   fl.addColorStop(0, '#15171b'); fl.addColorStop(1, '#0a0b0d');
   ctx.fillStyle = fl;
   ctx.beginPath(); ctx.arc(cx, cy, S, 0, TAU); ctx.fill();
 }
 
+function rimGradient() {
+  const g = ctx.createConicGradient ? ctx.createConicGradient(-0.6, cx, cy) : null;
+  if (g) {
+    const bands = ['#e9edf1', '#9097a1', '#5d636c', '#a9b0b8', '#f5f7f9', '#7c838c',
+                   '#4b5058', '#8e959e', '#d6dbe0', '#e9edf1'];
+    bands.forEach((c, i) => g.addColorStop(i / (bands.length - 1), c));
+  }
+  return g || '#999';
+}
+
+function drawFragments() {
+  const w = S * 0.065, rr = S * (1 + 0.065 / 2), grad = rimGradient();
+  for (const f of frags) {
+    const mx = sx(f.mx), my = sy(f.my);
+    ctx.save();
+    ctx.translate(mx + f.ox * S, my - f.oy * S);
+    ctx.rotate(f.rot);
+    ctx.translate(-mx, -my);
+    ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = S * 0.03; ctx.shadowOffsetY = S * 0.01;
+    ctx.lineWidth = w; ctx.strokeStyle = grad; ctx.lineCap = 'butt';
+    ctx.beginPath(); ctx.arc(cx, cy, rr, f.a0, f.a1); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawCracks() {
+  const p = Math.min(1, crackT / CRACK_TIME);
+  for (const c of cracks) {
+    if (p < c.at) continue;
+    const grow = Math.min(1, (p - c.at) / 0.3);
+    for (const [li, pts] of c.lines.entries()) {
+      const g = li === 0 ? Math.min(1, grow * 2) : grow;
+      const n = Math.max(2, Math.ceil(pts.length * g));
+      for (const [col, wid] of [['rgba(255,255,255,0.55)', S * 0.012], ['#0c0d10', S * 0.007]]) {
+        ctx.strokeStyle = col; ctx.lineWidth = li === 0 ? wid : wid * 0.7;
+        ctx.lineJoin = 'miter'; ctx.beginPath();
+        for (let k = 0; k < n; k++) {
+          const [a, r] = pts[k];
+          const x = cx + Math.cos(a) * r * S, y = cy + Math.sin(a) * r * S;
+          k ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+        }
+        ctx.stroke();
+      }
+    }
+  }
+}
+
 function drawRim() {
+  if (phase === 'burst') { drawFragments(); return; }
   const w = S * 0.065, rr = S * (1 + 0.065 / 2);
   // brushed steel: a conic sweep of light and dark bands
   const g = ctx.createConicGradient ? ctx.createConicGradient(-0.6, cx, cy) : null;
@@ -364,9 +491,18 @@ function drawArms() {
 function draw() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   drawDrum();
+  const j = shake * S * 0.012;
+  ctx.setTransform(dpr, 0, 0, dpr, (Math.random() - 0.5) * j * dpr, (Math.random() - 0.5) * j * dpr);
   drawBalls();
   drawArms();
   drawRim();
+  if (phase === 'crack') drawCracks();
+  if (flash > 0.01) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const fg = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(W, H));
+    fg.addColorStop(0, `rgba(255,255,255,${0.55 * flash})`); fg.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = fg; ctx.fillRect(0, 0, W, H);
+  }
 }
 
 let last = performance.now();
