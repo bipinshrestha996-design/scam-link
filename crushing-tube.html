@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Crushing Tube</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: manipulation; }
+  #hud {
+    position: fixed; top: 16px; left: 0; right: 0; text-align: center;
+    color: #bbb; font: 600 18px system-ui, sans-serif; pointer-events: none;
+  }
+  #hint {
+    position: fixed; bottom: 14px; left: 0; right: 0; text-align: center;
+    color: #666; font: 13px system-ui, sans-serif; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<div id="hint">tap to turn on sound · tap again to speed up the arm</div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+const hint = document.getElementById('hint');
+let W, H, S, cx, cy;
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  S = Math.min(W, H) * 0.45;          // 1 world unit = outer ring radius
+  cx = W / 2; cy = H / 2;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------------------------------------------------------------------------
+// Geometry. Angles: 0 = up, increasing clockwise. "s" = angle measured
+// clockwise from the spike, so s in [0, TAU). Balls travel toward s = TAU,
+// where the tube tapers shut onto the spike.
+// ---------------------------------------------------------------------------
+const TAU = Math.PI * 2;
+const OUTER = 1.0;
+const REST_GAP = 0.09;           // open tube width
+const MIN_GAP = 0.012;           // width under the roller
+const ROLLER_R = 0.032;
+const CAP_R = 0.034;
+const SPIKE = 0.40 * TAU;        // where the tube pinches shut (bottom right)
+const TAPER_IN = 0.55;           // length of the narrowing before the spike
+const TAPER_OUT = 0.35;          // re-opening after the spike
+const RHO = CAP_R / (OUTER - REST_GAP / 2);  // ball radius as an angle
+const DIAM = 2 * RHO;
+const STOP = TAPER_IN * (2 * CAP_R) / REST_GAP; // where a ball jams in the taper
+const S_MAX = TAU - STOP;        // furthest a ball can go
+const S_MIN = TAPER_OUT * 0.8;   // where new balls appear past the spike
+const CONTACT = RHO + ROLLER_R / (OUTER - REST_GAP / 2) + 0.01;
+const MAX_BALLS = 64;
+const CRUSH_DELAY = 0.11;        // seconds the roller presses before a pop
+
+const N = 1440;
+const rest = new Float32Array(N);
+for (let i = 0; i < N; i++) {
+  const s = i / N * TAU;
+  rest[i] = REST_GAP * Math.min(1, (TAU - s) / TAPER_IN, s / TAPER_OUT);
+}
+const gap = Float32Array.from(rest);
+
+function wrap(a) { a %= TAU; return a < 0 ? a + TAU : a; }
+function angDiff(a, b) { let d = wrap(a - b); return d > Math.PI ? d - TAU : d; }
+function polar(a, r) { return [cx + Math.sin(a) * r * S, cy - Math.cos(a) * r * S]; }
+function gapAtS(s) {
+  const f = wrap(s) / TAU * N;
+  const i = Math.floor(f) % N, j = (i + 1) % N, t = f - Math.floor(f);
+  return gap[i] * (1 - t) + gap[j] * t;
+}
+const toAngle = s => SPIKE + s;
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+let rollerS = 0.6;               // roller position in s-coordinates
+let armSpeed = 1.2, boost = 0;
+let balls = [{ s: 2.0, v: 0, age: 1 }];
+let mode = 'grow';               // 'grow' = crush doubles, 'drain' = crush pops
+let pressTime = 0;
+let shake = 0;
+const shards = [];
+
+// ---------------------------------------------------------------------------
+// Sound
+// ---------------------------------------------------------------------------
+let actx = null, noiseBuf = null;
+function initAudio() {
+  if (actx) { actx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  actx = new AC();
+  noiseBuf = actx.createBuffer(1, actx.sampleRate * 0.08, actx.sampleRate);
+  const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length) ** 2;
+}
+function popSound(pitch) {
+  if (!actx) return;
+  const t = actx.currentTime;
+  const out = actx.createGain();
+  out.gain.value = 0.55;
+  out.connect(actx.destination);
+
+  // the "pop": a fast downward pitch sweep
+  const o = actx.createOscillator(), og = actx.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(900 * pitch, t);
+  o.frequency.exponentialRampToValueAtTime(140 * pitch, t + 0.07);
+  og.gain.setValueAtTime(0.9, t);
+  og.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+  o.connect(og).connect(out);
+  o.start(t); o.stop(t + 0.11);
+
+  // the "snap": a short filtered noise burst
+  const n = actx.createBufferSource(), f = actx.createBiquadFilter(), ng = actx.createGain();
+  n.buffer = noiseBuf;
+  f.type = 'bandpass'; f.frequency.value = 2200 * pitch; f.Q.value = 1.2;
+  ng.gain.value = 0.7;
+  n.connect(f).connect(ng).connect(out);
+  n.start(t);
+}
+
+canvas.addEventListener('pointerdown', () => {
+  if (!actx) { initAudio(); hint.textContent = 'tap to speed up the arm'; return; }
+  initAudio();
+  boost = 5;
+});
+
+// ---------------------------------------------------------------------------
+// Simulation
+// ---------------------------------------------------------------------------
+
+// Keep sorted balls in [lo, hi] without overlapping. Walls move with loV / hiV.
+function solveSegment(list, lo, hi, loV, hiV) {
+  // free-flight collisions between neighbours: equal masses swap velocity
+  for (let i = 0; i + 1 < list.length; i++) {
+    const a = list[i], b = list[i + 1];
+    if (b.s - a.s < DIAM && a.v > b.v) {
+      const t = a.v; a.v = b.v * 0.9; b.v = t * 0.9;
+    }
+  }
+  // push forward from the low wall
+  let min = lo;
+  for (const b of list) {
+    if (b.s < min) { b.s = min; if (b.v < loV) b.v = loV; }
+    min = b.s + DIAM;
+  }
+  // push back from the high wall
+  let max = hi;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const b = list[i];
+    if (b.s > max) { b.s = max; if (b.v > hiV) b.v = hiV - (b.v - hiV) * 0.25; }
+    max = b.s - DIAM;
+  }
+}
+
+function crush(ball) {
+  const a = toAngle(ball.s);
+  const [x, y] = polar(a, OUTER - CAP_R);
+  for (let k = 0; k < 12; k++) {
+    const ang = Math.random() * TAU, sp = 60 + Math.random() * 220;
+    shards.push({ x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp,
+                  life: 0.45 + Math.random() * 0.3, size: 1.5 + Math.random() * 2.5 });
+  }
+  balls.splice(balls.indexOf(ball), 1);
+  shake = 1;
+
+  if (mode === 'grow' && balls.length + 2 > MAX_BALLS) mode = 'drain';
+  if (mode === 'drain' && balls.length === 0) mode = 'grow';
+
+  if (mode === 'grow') {
+    // squirts out past the spike as two balls
+    balls.push({ s: S_MIN, v: 3.4 + Math.random() * 0.6, age: 0 });
+    balls.push({ s: S_MIN + DIAM, v: 3.9 + Math.random() * 0.6, age: 0 });
+    popSound(0.9 + Math.random() * 0.4);
+  } else {
+    popSound(0.6 + Math.random() * 0.25);
+  }
+}
+
+function step(dt, t) {
+  const base = 1.1 + 0.9 * Math.max(0, Math.sin(t * 0.7)) ** 3;
+  boost *= Math.exp(-dt * 1.5);
+  armSpeed = base + boost;
+
+  // integrate balls (rolling friction)
+  for (const b of balls) {
+    b.v *= Math.exp(-dt * 0.8);
+    b.s += b.v * dt;
+    b.age += dt;
+  }
+
+  // split into balls ahead of the roller (heading into the spike) and behind it
+  const ahead = [], behind = [];
+  for (const b of balls) (b.s > rollerS ? ahead : behind).push(b);
+  ahead.sort((p, q) => p.s - q.s);
+  behind.sort((p, q) => p.s - q.s);
+
+  // advance the roller unless the balls ahead are jammed against the spike
+  let next = rollerS + armSpeed * dt;
+  let jammed = false;
+  if (ahead.length) {
+    const limit = S_MAX - (ahead.length - 1) * DIAM - CONTACT;
+    if (next >= limit) { next = Math.max(rollerS, limit); jammed = true; }
+  }
+  const moved = next - rollerS;
+  rollerS = next;
+  if (rollerS >= TAU) {             // passed the spike with nothing ahead
+    rollerS -= TAU;
+    for (const b of behind) if (b.s > rollerS) ahead.push(b);
+  }
+
+  solveSegment(ahead, rollerS + CONTACT, S_MAX, moved / dt, 0);
+  solveSegment(behind, S_MIN, Math.max(S_MIN, rollerS - CONTACT), 0, moved / dt);
+
+  // pressing on a jammed row: after a short squeeze, the front ball pops
+  if (jammed) {
+    pressTime += dt;
+    if (pressTime > CRUSH_DELAY) { pressTime = 0; crush(ahead[ahead.length - 1]); }
+  } else {
+    pressTime = 0;
+  }
+
+  // flexible inner wall: springs back, pinched under the roller
+  const width = 0.14;
+  const relax = 1 - Math.exp(-dt * 2);
+  for (let i = 0; i < N; i++) {
+    gap[i] += (rest[i] - gap[i]) * relax;
+    const d = angDiff(i / N * TAU, rollerS);
+    if (Math.abs(d) < width) {
+      const k = 0.5 + 0.5 * Math.cos(Math.PI * d / width);
+      const target = rest[i] - (rest[i] - Math.min(rest[i], MIN_GAP)) * k;
+      if (gap[i] > target) gap[i] = target;
+    }
+  }
+
+  for (const p of shards) {
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= Math.exp(-dt * 3); p.vy *= Math.exp(-dt * 3);
+    p.life -= dt;
+  }
+  for (let i = shards.length - 1; i >= 0; i--) if (shards[i].life <= 0) shards.splice(i, 1);
+  shake *= Math.exp(-dt * 18);
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+function drawWalls() {
+  const lw = Math.max(2, S * 0.008);
+  ctx.lineWidth = lw; ctx.strokeStyle = '#fff'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.arc(cx, cy, OUTER * S, 0, TAU); ctx.stroke();
+
+  ctx.beginPath();
+  for (let k = 0; k <= 900; k++) {
+    const s = k / 900 * TAU;
+    const [x, y] = polar(toAngle(s), OUTER - gapAtS(s));
+    k ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  }
+  ctx.stroke();
+
+  // the spike: a sharp tooth on the outer ring right where balls jam
+  const tipS = S_MAX + RHO * 0.75;
+  const [tx, ty] = polar(toAngle(tipS), OUTER - CAP_R * 1.75);
+  const [ax, ay] = polar(toAngle(S_MAX + RHO - 0.012), OUTER);
+  const [bx, by] = polar(toAngle(S_MAX + RHO + 0.11), OUTER);
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(ax, ay);
+  ctx.arc(cx, cy, OUTER * S, toAngle(S_MAX + RHO - 0.012) - Math.PI / 2,
+          toAngle(S_MAX + RHO + 0.11) - Math.PI / 2);
+  ctx.lineTo(bx, by); ctx.closePath(); ctx.fill();
+}
+
+function drawBalls() {
+  for (const b of balls) {
+    const [x, y] = polar(toAngle(b.s), OUTER - gapAtS(b.s) / 2);
+    const fresh = Math.max(0, 1 - b.age / 0.35);
+    const r = CAP_R * S * (1 + 0.25 * fresh);
+    const shade = Math.round(154 + 101 * fresh);
+    ctx.fillStyle = `rgb(${shade},${shade + 3},${shade + 10})`;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#3a3c41';
+    ctx.beginPath(); ctx.arc(x, y, r * 0.35, 0, TAU); ctx.fill();
+  }
+}
+
+function drawShards() {
+  for (const p of shards) {
+    ctx.fillStyle = `rgba(210,212,218,${Math.min(1, p.life * 2.5)})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+  }
+}
+
+function drawArm() {
+  const a = toAngle(rollerS);
+  const tipR = OUTER - gapAtS(rollerS) - ROLLER_R;
+  const [px, py] = polar(0, 0);
+  const [tx, ty] = polar(a, tipR);
+  const w = S * 0.045;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#5c5f66'; ctx.lineWidth = w + 3;
+  ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(tx, ty); ctx.stroke();
+  ctx.strokeStyle = '#b9bcc3'; ctx.lineWidth = w;
+  ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(tx, ty); ctx.stroke();
+
+  ctx.fillStyle = '#6d7078';
+  for (let k = 1; k <= 4; k++) {
+    const [rx, ry] = polar(a, tipR * (0.2 + k * 0.19));
+    ctx.beginPath(); ctx.arc(rx, ry, w * 0.12, 0, TAU); ctx.fill();
+  }
+  ctx.fillStyle = '#8a8d94';
+  ctx.beginPath(); ctx.arc(px, py, w * 0.85, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#d9dbe0';
+  ctx.beginPath(); ctx.arc(px, py, w * 0.32, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  const rg = ctx.createRadialGradient(tx - 4, ty - 4, 1, tx, ty, ROLLER_R * S);
+  rg.addColorStop(0, '#ff8a7a'); rg.addColorStop(1, '#d9241a');
+  ctx.fillStyle = rg;
+  ctx.beginPath(); ctx.arc(tx, ty, ROLLER_R * S, 0, TAU); ctx.fill();
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  for (let i = 0; i < 6; i++) step(dt / 6, now / 1000);
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const dpr = window.devicePixelRatio || 1;
+  const j = shake * S * 0.006;
+  ctx.setTransform(dpr, 0, 0, dpr, (Math.random() - 0.5) * j * dpr, (Math.random() - 0.5) * j * dpr);
+
+  drawWalls();
+  drawBalls();
+  drawShards();
+  drawArm();
+  hud.textContent = `${balls.length} ball${balls.length === 1 ? '' : 's'}`;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
