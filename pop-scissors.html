@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Rainbow Pop Scissors</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #08070b; overflow: hidden; }
+  html, body { margin: 0; height: 100%; background: #0b0c0e; overflow: hidden; }
   canvas { display: block; width: 100vw; height: 100vh; touch-action: manipulation; }
   #hint {
     position: fixed; bottom: 14px; left: 0; right: 0; text-align: center;
@@ -17,47 +17,49 @@
 <canvas id="c"></canvas>
 <div id="hint">tap to turn on sound</div>
 <script>
-// A pair of half-circle arms hinged at the centre swing in opposite directions,
-// close into a ring and cross like scissors. Balls caught between them pop and
-// split in two; each split takes the next colour of the rainbow.
+// A steel drum with a steel scissor hinge in the middle. Two half-circle arms
+// swing in opposite directions, close into a ring and cross. Beads fall under
+// gravity, pile up, get scooped and carried; a bead pinched between the arms
+// pops into two, each one shade further round the rainbow.
 
 const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
 const hint = document.getElementById('hint');
 let W, H, S, cx, cy, dpr;
+let sprites = new Map();
 function resize() {
   dpr = window.devicePixelRatio || 1;
   W = window.innerWidth; H = window.innerHeight;
   canvas.width = W * dpr; canvas.height = H * dpr;
-  S = Math.min(W, H) * 0.46;
+  S = Math.min(W, H) * 0.44;
   cx = W / 2; cy = H / 2;
+  sprites = new Map();
 }
 window.addEventListener('resize', resize);
 resize();
 
-// ---- world (y up, container radius 1, hub at origin) ----
+// ---- world: y up, drum radius 1, hub at the origin ----
 const TAU = Math.PI * 2;
-const ARM_CHORD = 0.9;          // hub-to-tip distance of each half-circle arm
-const ARM_A = ARM_CHORD / 2;    // radius of each half circle
-const ARM_T = 0.034;            // arm thickness
-const BALL_R = 0.013;
-const SPEED = 0.62;             // cruising ball speed
-const OMEGA = 1.45;             // arm angular speed (rad/s)
-const MAX_BALLS = 2000;
-const HUE_STEP = 37;            // colour shift per pop
+const ARM_CHORD = 0.975;
+const ARM_A = ARM_CHORD / 2;
+const ARM_T = 0.036;
+const R = 0.016;                 // bead radius
+const G = 1.7;                   // gravity
+const OMEGA = 1.1;              // arm angular speed (rad/s)
+const E_WALL = 0.45, E_BALL = 0.35, E_ARM = 0.3;   // restitution
+const MAX_BALLS = 1300;
+const HUE_STEP = 37;
 
 let time = 0;
 let balls = [];
-const rings = [];               // pop flashes
-function addBall(x, y, ang, hue, ghost) {
-  balls.push({ x, y, vx: Math.cos(ang) * SPEED, vy: Math.sin(ang) * SPEED, hue, ghost: ghost || 0 });
+const flashes = [];
+function addBall(x, y, vx, vy, hue, ghost) {
+  balls.push({ x, y, vx, vy, hue, ghost: ghost || 0 });
 }
-addBall(0.35, 0.55, 2.4, 0);
+addBall(-0.3, 0.5, 0.15, 0, 0);
 
-// ---- sound ----------------------------------------------------------------
-// Each click is modal: a tiny broadband snap plus two damped resonances
-// (~1 kHz and ~2.36x that), the way a small hard object actually rings.
-window.__sfx = [];              // [time, gain, pitch] log, used for offline audio
+// ---- sound: modal clicks, loudness from the real impact speed ----
+window.__sfx = [];
 let actx = null, noiseBuf = null, lastClick = -1;
 function initAudio() {
   if (actx) { actx.resume(); return; }
@@ -66,22 +68,21 @@ function initAudio() {
   actx = new AC();
   noiseBuf = actx.createBuffer(1, Math.floor(actx.sampleRate * 0.012), actx.sampleRate);
   const d = noiseBuf.getChannelData(0);
-  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (actx.sampleRate * 0.0015));
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (actx.sampleRate * 0.0012));
 }
 function click(gain, pitch) {
-  const minGap = gain > 0.6 ? 0.012 : 0.03;
-  if (time - lastClick < minGap) return;
+  if (time - lastClick < (gain >= 0.9 ? 0.012 : 0.022)) return;
   lastClick = time;
   window.__sfx.push([time, gain, pitch]);
   if (!actx) return;
   const t = actx.currentTime;
   const out = actx.createGain(); out.gain.value = gain * 0.5; out.connect(actx.destination);
   const n = actx.createBufferSource(), hp = actx.createBiquadFilter();
-  n.buffer = noiseBuf; hp.type = 'highpass'; hp.frequency.value = 3000;
+  n.buffer = noiseBuf; hp.type = 'highpass'; hp.frequency.value = 2500;
   n.connect(hp).connect(out); n.start(t);
-  [[1005, 1, 0.009], [2366, 0.55, 0.006], [1360, 0.2, 0.005]].forEach(([f, a, tau]) => {
+  [[1005, 1, 0.0085], [2366, 0.55, 0.0055], [1360, 0.22, 0.005]].forEach(([f, a, tau]) => {
     const o = actx.createOscillator(), g = actx.createGain();
-    o.frequency.value = f * pitch;
+    o.frequency.value = f * pitch * (0.97 + Math.random() * 0.06);
     g.gain.setValueAtTime(a, t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + tau * 7);
     o.connect(g).connect(out); o.start(t); o.stop(t + tau * 7 + 0.01);
@@ -89,180 +90,290 @@ function click(gain, pitch) {
 }
 canvas.addEventListener('pointerdown', () => { initAudio(); hint.style.display = 'none'; });
 
-// ---- arms -----------------------------------------------------------------
-// Right arm: chord direction turns clockwise, bulging to its left.
-// Left arm: mirror image. Together they form a ring when both chords align.
+// ---- arms ----
 function arms() {
-  const pR = -OMEGA * time;
+  const pR = -Math.PI / 2 - OMEGA * time + 1.2;
   const pL = Math.PI - pR;
   return [
     { ux: Math.cos(pR), uy: Math.sin(pR), nx: -Math.sin(pR), ny: Math.cos(pR), w: -OMEGA },
     { ux: Math.cos(pL), uy: Math.sin(pL), nx: Math.sin(pL), ny: -Math.cos(pL), w: OMEGA },
   ].map(a => ({ ...a, cx: a.ux * ARM_A, cy: a.uy * ARM_A }));
 }
-// nearest point on a half-circle arm
 function nearest(arm, px, py) {
   const wx = px - arm.cx, wy = py - arm.cy;
-  const wu = wx * arm.ux + wy * arm.uy, wn = wx * arm.nx + wy * arm.ny;
-  const s = Math.atan2(wn, -wu);
+  const s = Math.atan2(wx * arm.nx + wy * arm.ny, -(wx * arm.ux + wy * arm.uy));
   if (s >= 0 && s <= Math.PI) {
     const l = Math.hypot(wx, wy) || 1e-9;
     return [arm.cx + wx / l * ARM_A, arm.cy + wy / l * ARM_A];
   }
-  const ex = arm.ux * ARM_CHORD, ey = arm.uy * ARM_CHORD;      // tip; other end is hub (0,0)
+  const ex = arm.ux * ARM_CHORD, ey = arm.uy * ARM_CHORD;
   return (px * px + py * py < (px - ex) ** 2 + (py - ey) ** 2) ? [0, 0] : [ex, ey];
 }
 
-function hsl(h, l) { return `hsl(${((h % 360) + 360) % 360},95%,${l}%)`; }
-
 function pop(b) {
   const hue = b.hue + HUE_STEP;
-  rings.push({ x: b.x, y: b.y, hue, life: 1 });
-  click(1, 0.92 + Math.random() * 0.22);
-  const i = balls.indexOf(b);
+  flashes.push({ x: b.x, y: b.y, hue, life: 1 });
+  click(1, 0.92 + Math.random() * 0.2);
+  // the halves leave gently, away from the hub (out of the closing gap)
+  const d = Math.hypot(b.x, b.y) || 1;
+  const ox = b.x / d, oy = b.y / d, px = -oy, py = ox;
+  const sp = 0.55, side = 0.18;
   if (balls.length < MAX_BALLS) {
-    const a = Math.random() * TAU;
-    balls[i] = { x: b.x, y: b.y, vx: Math.cos(a) * SPEED, vy: Math.sin(a) * SPEED, hue, ghost: 0.35 };
-    addBall(b.x, b.y, a + Math.PI, hue, 0.35);
+    b.hue = hue; b.ghost = 0.3;
+    b.x += px * R; b.y += py * R;
+    b.vx = ox * sp + px * side; b.vy = oy * sp + py * side;
+    addBall(b.x - 2 * px * R, b.y - 2 * py * R, ox * sp - px * side, oy * sp - py * side, hue, 0.3);
   } else {
-    b.hue = hue; b.ghost = 0.35;   // full: just recolour
+    b.hue = hue; b.ghost = 0.3;
+    b.vx = ox * sp; b.vy = oy * sp;
   }
 }
 
 function step(dt) {
   time += dt;
   const A = arms();
-  const reach = ARM_T / 2 + BALL_R;
-  const crushed = [];
+  const reach = ARM_T / 2 + R;
+  const drag = Math.exp(-dt * 0.15);
+
   for (const b of balls) {
+    b.vy -= G * dt;
+    b.vx *= drag; b.vy *= drag;
     b.x += b.vx * dt; b.y += b.vy * dt;
     if (b.ghost > 0) b.ghost -= dt;
+  }
 
-    // container wall
+  // bead-bead contacts via a uniform grid
+  const cell = 2 * R, grid = new Map();
+  for (let i = 0; i < balls.length; i++) {
+    const b = balls[i];
+    const k = (Math.floor(b.x / cell) + 200) * 1000 + Math.floor(b.y / cell) + 200;
+    let l = grid.get(k); if (!l) grid.set(k, l = []); l.push(i);
+  }
+  for (let i = 0; i < balls.length; i++) {
+    const a = balls[i];
+    const gx = Math.floor(a.x / cell) + 200, gy = Math.floor(a.y / cell) + 200;
+    for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) {
+      const l = grid.get((gx + ox) * 1000 + gy + oy); if (!l) continue;
+      for (const j of l) {
+        if (j <= i) continue;
+        const b = balls[j];
+        let dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy;
+        if (d2 >= 4 * R * R) continue;
+        let d = Math.sqrt(d2);
+        if (d < 1e-7) { dx = 1e-3; dy = 0; d = 1e-3; }
+        const nx = dx / d, ny = dy / d, pen = (2 * R - d) * 0.5;
+        a.x -= nx * pen; a.y -= ny * pen; b.x += nx * pen; b.y += ny * pen;
+        const vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+        if (vn < 0) {
+          const j2 = -(1 + E_BALL) * vn / 2;
+          a.vx -= j2 * nx; a.vy -= j2 * ny; b.vx += j2 * nx; b.vy += j2 * ny;
+          // a touch of sliding friction
+          const tx = -ny, ty = nx, vt = (b.vx - a.vx) * tx + (b.vy - a.vy) * ty;
+          const f = vt * 0.05;
+          a.vx += f * tx; a.vy += f * ty; b.vx -= f * tx; b.vy -= f * ty;
+          if (-vn > 0.45) click(Math.min(0.32, -vn * 0.22), 1.1 + Math.random() * 0.15);
+        }
+      }
+    }
+  }
+
+  const crushed = [];
+  for (const b of balls) {
+    // drum wall
     const d = Math.hypot(b.x, b.y);
-    if (d > 1 - BALL_R) {
+    if (d > 1 - R) {
       const nx = b.x / d, ny = b.y / d;
-      b.x = nx * (1 - BALL_R); b.y = ny * (1 - BALL_R);
+      b.x = nx * (1 - R); b.y = ny * (1 - R);
       const vn = b.vx * nx + b.vy * ny;
-      if (vn > 0) { b.vx -= 2 * vn * nx; b.vy -= 2 * vn * ny; if (vn > 0.3) click(0.22, 0.95 + Math.random() * 0.1); }
+      if (vn > 0) {
+        b.vx -= (1 + E_WALL) * vn * nx; b.vy -= (1 + E_WALL) * vn * ny;
+        b.vx *= 0.995; b.vy *= 0.995;
+        if (vn > 0.35) click(Math.min(0.4, vn * 0.3), 0.92 + Math.random() * 0.08);
+      }
     }
 
-    // arms
+    // arms: moving steel surfaces that push, carry and pinch
     const touch = [];
     if (b.ghost <= 0) for (const arm of A) {
       const [qx, qy] = nearest(arm, b.x, b.y);
       let dx = b.x - qx, dy = b.y - qy, dd = Math.hypot(dx, dy);
       if (dd >= reach) continue;
       if (dd < 1e-6) { dx = arm.nx; dy = arm.ny; dd = 1; }
-      const nx = dx / dd, ny = dy / dd, pen = reach - dd;
+      const nx = dx / dd, ny = dy / dd;
       touch.push([nx, ny]);
-      b.x += nx * pen; b.y += ny * pen;
-      const avx = -arm.w * qy, avy = arm.w * qx;                // surface velocity
-      const rvn = (b.vx - avx) * nx + (b.vy - avy) * ny;
-      if (rvn < 0) {
-        b.vx -= 2 * rvn * nx; b.vy -= 2 * rvn * ny;
-        if (-rvn > 0.35) click(0.3, 1.05 + Math.random() * 0.15);
+      b.x += nx * (reach - dd); b.y += ny * (reach - dd);
+      const avx = -arm.w * qy, avy = arm.w * qx;
+      let rvx = b.vx - avx, rvy = b.vy - avy;
+      const vn = rvx * nx + rvy * ny;
+      if (vn < 0) {
+        rvx -= (1 + E_ARM) * vn * nx; rvy -= (1 + E_ARM) * vn * ny;
+        const tx = -ny, ty = nx, vt = rvx * tx + rvy * ty;
+        rvx -= vt * 0.15 * tx; rvy -= vt * 0.15 * ty;          // grip
+        b.vx = rvx + avx; b.vy = rvy + avy;
+        if (-vn > 0.35) click(Math.min(0.4, -vn * 0.3), 1.0 + Math.random() * 0.12);
       }
     }
-    // pinched: touching both arms from opposite sides for a few steps in a row
-    // ...or trapped inside both half-circles (the closing lens) and pressed
-    // against both arms, which also covers the squeeze into the hub.
     let lens = b.ghost <= 0;
     for (const arm of A) {
       if (!lens) break;
-      const wx = b.x - arm.cx, wy = b.y - arm.cy;
-      const dc = Math.hypot(wx, wy);
+      const wx = b.x - arm.cx, wy = b.y - arm.cy, dc = Math.hypot(wx, wy);
       lens = dc < ARM_A && ARM_A - dc < reach * 1.5 && wx * arm.nx + wy * arm.ny > -ARM_A * 0.2;
     }
-    const pinched = lens || (touch.length === 2 &&
-      touch[0][0] * touch[1][0] + touch[0][1] * touch[1][1] < -0.2);
-    b.squeeze = pinched ? (b.squeeze || 0) + 1 : 0;
-    if (b.squeeze >= 1) crushed.push(b);
-
-    // settle back to cruising speed
-    const sp = Math.hypot(b.vx, b.vy) || 1e-6;
-    const k = 1 + (SPEED / sp - 1) * Math.min(1, dt * 1.5);
-    b.vx *= k; b.vy *= k;
+    if (lens || (touch.length === 2 &&
+        touch[0][0] * touch[1][0] + touch[0][1] * touch[1][1] < -0.2)) crushed.push(b);
   }
   for (const b of crushed) pop(b);
-  for (const r of rings) r.life -= dt * 3.5;
-  for (let i = rings.length - 1; i >= 0; i--) if (rings[i].life <= 0) rings.splice(i, 1);
+  for (const f of flashes) f.life -= dt * 4;
+  for (let i = flashes.length - 1; i >= 0; i--) if (flashes[i].life <= 0) flashes.splice(i, 1);
 }
 
-// ---- drawing ----------------------------------------------------------------
-function sx(x) { return cx + x * S; }
-function sy(y) { return cy - y * S; }
+// ---- drawing ----
+const sx = x => cx + x * S, sy = y => cy - y * S;
 
-function draw() {
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#08070b';
-  ctx.fillRect(0, 0, W, H);
+function sprite(h) {
+  let c = sprites.get(h);
+  if (c) return c;
+  const r = R * S * dpr, size = Math.ceil(r * 2 + 4);
+  c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'), m = size / 2;
+  const grad = g.createRadialGradient(m - r * 0.35, m - r * 0.4, r * 0.05, m, m, r);
+  grad.addColorStop(0, `hsl(${h},100%,92%)`);
+  grad.addColorStop(0.25, `hsl(${h},88%,62%)`);
+  grad.addColorStop(0.8, `hsl(${h},85%,40%)`);
+  grad.addColorStop(1, `hsl(${h},80%,22%)`);
+  g.fillStyle = grad;
+  g.beginPath(); g.arc(m, m, r, 0, TAU); g.fill();
+  sprites.set(h, c);
+  return c;
+}
 
-  // rainbow container ring with a soft glow, slowly turning
-  const cg = ctx.createConicGradient ? ctx.createConicGradient(time * 0.3, cx, cy) : null;
-  if (cg) for (let k = 0; k <= 6; k++) cg.addColorStop(k / 6, hsl(k * 60, 60));
+function steelStroke(path, width) {
+  // layered strokes read as a rounded polished bar
+  const layers = [
+    ['#2b2f35', width + 2.5],
+    ['#6f7680', width],
+    ['#9aa1ab', width * 0.72],
+    ['#c9ced5', width * 0.4],
+    ['#eef1f4', width * 0.12],
+  ];
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const [c, w] of layers) { ctx.strokeStyle = c; ctx.lineWidth = w; path(); ctx.stroke(); }
+}
+
+function drawDrum() {
+  // background vignette
+  const bg = ctx.createRadialGradient(cx, cy, S * 0.2, cx, cy, Math.max(W, H) * 0.8);
+  bg.addColorStop(0, '#16181c'); bg.addColorStop(1, '#060708');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  // drum floor
+  const fl = ctx.createRadialGradient(cx, cy - S * 0.3, S * 0.1, cx, cy, S);
+  fl.addColorStop(0, '#15171b'); fl.addColorStop(1, '#0a0b0d');
+  ctx.fillStyle = fl;
+  ctx.beginPath(); ctx.arc(cx, cy, S, 0, TAU); ctx.fill();
+}
+
+function drawRim() {
+  const w = S * 0.065, rr = S * (1 + 0.065 / 2);
+  // brushed steel: a conic sweep of light and dark bands
+  const g = ctx.createConicGradient ? ctx.createConicGradient(-0.6, cx, cy) : null;
+  if (g) {
+    const bands = ['#e9edf1', '#9097a1', '#5d636c', '#a9b0b8', '#f5f7f9', '#7c838c',
+                   '#4b5058', '#8e959e', '#d6dbe0', '#e9edf1'];
+    bands.forEach((c, i) => g.addColorStop(i / (bands.length - 1), c));
+  }
   ctx.save();
-  ctx.lineWidth = S * 0.012;
-  ctx.strokeStyle = cg || '#888';
-  ctx.shadowColor = 'rgba(255,255,255,0.25)'; ctx.shadowBlur = S * 0.05;
-  ctx.globalAlpha = 0.75;
-  ctx.beginPath(); ctx.arc(cx, cy, S * (1 + 0.006), 0, TAU); ctx.stroke();
+  ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = S * 0.04; ctx.shadowOffsetY = S * 0.012;
+  ctx.lineWidth = w; ctx.strokeStyle = g || '#999';
+  ctx.beginPath(); ctx.arc(cx, cy, rr, 0, TAU); ctx.stroke();
   ctx.restore();
+  // bevel edges
+  ctx.lineWidth = Math.max(1, S * 0.004);
+  ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+  ctx.beginPath(); ctx.arc(cx, cy, S + 0.5, 0, TAU); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.beginPath(); ctx.arc(cx, cy, S * 1.005, Math.PI * 1.05, Math.PI * 1.75); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.beginPath(); ctx.arc(cx, cy, rr + w / 2 - 1, Math.PI * 1.1, Math.PI * 1.7); ctx.stroke();
+  // inner shadow cast by the rim onto the floor
+  const sh = ctx.createRadialGradient(cx, cy, S * 0.9, cx, cy, S);
+  sh.addColorStop(0, 'rgba(0,0,0,0)'); sh.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = sh;
+  ctx.beginPath(); ctx.arc(cx, cy, S, 0, TAU); ctx.fill();
+}
 
-  // balls, batched by colour
-  const groups = new Map();
+function drawBalls() {
+  const r = R * S;
+  // soft contact shadows first
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath();
+  for (const b of balls) { ctx.moveTo(sx(b.x) + r * 1.05 + r * 0.25, sy(b.y) + r * 0.3); ctx.arc(sx(b.x) + r * 0.25, sy(b.y) + r * 0.3, r * 1.05, 0, TAU); }
+  ctx.fill();
   for (const b of balls) {
-    const h = ((b.hue % 360) + 360) % 360;
-    if (!groups.has(h)) groups.set(h, []);
-    groups.get(h).push(b);
+    const h = ((Math.round(b.hue) % 360) + 360) % 360;
+    const sp = sprite(h), s = sp.width / dpr;
+    ctx.drawImage(sp, sx(b.x) - s / 2, sy(b.y) - s / 2, s, s);
   }
-  const r = BALL_R * S;
-  for (const [h, list] of groups) {
-    ctx.fillStyle = hsl(h, 62);
-    ctx.beginPath();
-    for (const b of list) { ctx.moveTo(sx(b.x) + r, sy(b.y)); ctx.arc(sx(b.x), sy(b.y), r, 0, TAU); }
-    ctx.fill();
-  }
-
-  // pop flashes
-  for (const p of rings) {
-    ctx.strokeStyle = hsl(p.hue, 70);
-    ctx.globalAlpha = Math.max(0, p.life);
-    ctx.lineWidth = S * 0.006;
-    ctx.beginPath(); ctx.arc(sx(p.x), sy(p.y), r * (1.2 + (1 - p.life) * 3.5), 0, TAU); ctx.stroke();
+  for (const f of flashes) {
+    ctx.globalAlpha = Math.max(0, f.life) * 0.8;
+    ctx.strokeStyle = `hsl(${f.hue % 360},100%,75%)`;
+    ctx.lineWidth = S * 0.005;
+    ctx.beginPath(); ctx.arc(sx(f.x), sy(f.y), r * (1.1 + (1 - f.life) * 2.5), 0, TAU); ctx.stroke();
   }
   ctx.globalAlpha = 1;
+}
 
-  // arms
+function drawArms() {
   const A = arms();
-  ctx.lineCap = 'round';
-  for (const [col, wid] of [['#7d6a55', ARM_T * S + 3], ['#e6d3b6', ARM_T * S]]) {
-    ctx.strokeStyle = col; ctx.lineWidth = wid;
-    for (const a of A) {
+  for (const a of A) {
+    const path = () => {
       ctx.beginPath();
-      for (let k = 0; k <= 60; k++) {
-        const s = k / 60 * Math.PI;
+      for (let k = 0; k <= 64; k++) {
+        const s = k / 64 * Math.PI;
         const x = a.cx + ARM_A * (-Math.cos(s) * a.ux + Math.sin(s) * a.nx);
         const y = a.cy + ARM_A * (-Math.cos(s) * a.uy + Math.sin(s) * a.ny);
         k ? ctx.lineTo(sx(x), sy(y)) : ctx.moveTo(sx(x), sy(y));
       }
-      ctx.stroke();
-    }
+    };
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = S * 0.02; ctx.shadowOffsetY = S * 0.01;
+    ctx.strokeStyle = '#3a3f46'; ctx.lineWidth = ARM_T * S; ctx.lineCap = 'round';
+    path(); ctx.stroke();
+    ctx.restore();
+    steelStroke(path, ARM_T * S);
   }
-  // hub
-  ctx.fillStyle = '#a8957c';
-  ctx.beginPath(); ctx.arc(cx, cy, S * 0.04, 0, TAU); ctx.fill();
-  ctx.fillStyle = '#e6d3b6';
-  ctx.beginPath(); ctx.arc(cx, cy, S * 0.028, 0, TAU); ctx.fill();
-  ctx.fillStyle = '#7d6a55';
-  ctx.beginPath(); ctx.arc(cx, cy, S * 0.011, 0, TAU); ctx.fill();
+  // hub bolt
+  const hr = S * 0.05;
+  const hg = ctx.createRadialGradient(cx - hr * 0.35, cy - hr * 0.4, hr * 0.1, cx, cy, hr);
+  hg.addColorStop(0, '#f4f6f8'); hg.addColorStop(0.5, '#9aa1ab'); hg.addColorStop(1, '#3d4249');
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = S * 0.02; ctx.shadowOffsetY = S * 0.01;
+  ctx.fillStyle = hg; ctx.beginPath(); ctx.arc(cx, cy, hr, 0, TAU); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = '#2b2f35'; ctx.lineWidth = Math.max(1, S * 0.004);
+  ctx.beginPath(); ctx.arc(cx, cy, hr * 0.45, 0, TAU); ctx.stroke();
+  // hex socket
+  ctx.fillStyle = '#4a5058';
+  ctx.beginPath();
+  for (let k = 0; k < 6; k++) {
+    const a = k / 6 * TAU + time * 0.0;
+    ctx[k ? 'lineTo' : 'moveTo'](cx + Math.cos(a) * hr * 0.28, cy + Math.sin(a) * hr * 0.28);
+  }
+  ctx.closePath(); ctx.fill();
+}
+
+function draw() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawDrum();
+  drawBalls();
+  drawArms();
+  drawRim();
 }
 
 let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  const n = 8;
+  const n = 10;
   for (let i = 0; i < n; i++) step(dt / n);
   draw();
   requestAnimationFrame(frame);
