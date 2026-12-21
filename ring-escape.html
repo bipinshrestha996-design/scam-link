@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Rainbow Ring Escape</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: manipulation; }
+  #hint {
+    position: fixed; bottom: 14px; left: 0; right: 0; text-align: center;
+    color: #777; font: 13px system-ui, sans-serif; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">tap to turn on sound</div>
+<script>
+// A glowing ball bounces inside 722 thin rainbow rings. Every ring has a gap;
+// the gaps line up into a slowly twisting wedge. Slip through a gap and that
+// ring shatters; hit the wedge and the ball tears through dozens at once.
+
+// ---- deterministic randomness (same run every time) ----
+let seed = 20261221;
+function rnd() {
+  seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+  let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+  return ((t ^ t >>> 14) >>> 0) / 4294967296;
+}
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const hint = document.getElementById('hint');
+let W, H, dpr, cx, cy, RS;
+function resize() {
+  dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  cx = W / 2; cy = H / 2;
+  RS = Math.min(W, H) * 0.27;          // on-screen radius of the current inner ring
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---- rings (world units: first ring radius 1; y points down like the screen) ----
+const TAU = Math.PI * 2;
+const N = 722;
+const Q = 1.0021;                     // radius ratio between neighbouring rings
+const OMEGA = 0.55;                   // rotation of the gap wedge (rad/s)
+const rings = [];
+for (let i = 0; i < N; i++) {
+  rings.push({
+    r: Math.pow(Q, i),
+    c0: i * 0.0095 + 0.35 * Math.sin(i * 0.013) + (rnd() - 0.5) * 0.09,
+    w: 0.72 + 0.22 * Math.sin(i * 0.029 + 1) + (rnd() - 0.5) * 0.14,
+    spin: OMEGA * (1 - 0.18 * i / N),
+    broken: -1,
+  });
+}
+
+let time = 0, k = 0;                  // k = index of the ring holding the ball
+let zoom = RS;                        // screen px per world unit (smoothed)
+let done = -1;                        // time the last ring broke
+const ball = { x: 0.25, y: -0.35, vx: 1.9, vy: -1.2, trail: [] };
+const BALL_R = 0.036, SPEED = 2.7, G = 2.2;
+const sparks = [];
+const waves = [];
+window.__sfx = [];
+
+function gapCenter(i) { const g = rings[i]; return g.c0 + g.spin * time; }
+// pacing: gaps open a little wider when the ball is behind schedule
+// (a few seconds of build-up, then a steady fall to zero around 35 s)
+let widthMul = 1;
+function targetLeft(t) { return t < 6 ? N : N * Math.max(0, 1 - (t - 6) / 29); }
+function gapWidth(i) { return rings[i].w * widthMul; }
+function inGap(i, ang) {
+  let d = (ang - gapCenter(i)) % TAU;
+  if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU;
+  return Math.abs(d) < gapWidth(i) / 2 - BALL_R * 0.6;
+}
+function hueOf(i) { return (i * 0.62 + time * 22) % 360; }
+function lightOf(i) { return 52 + 22 * Math.sin(i * 0.047 - time * 0.9); }
+
+// ---- sound (live): marimba-like bounces, glassy breaks ----
+let actx = null, noteIx = 0;
+function initAudio() {
+  if (actx) { actx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (AC) actx = new AC();
+}
+canvas.addEventListener('pointerdown', () => { initAudio(); hint.style.display = 'none'; });
+function tone(freqs, gain, decay) {
+  if (!actx) return;
+  const t = actx.currentTime;
+  const out = actx.createGain(); out.gain.value = gain; out.connect(actx.destination);
+  freqs.forEach(([f, a, d]) => {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(a, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + d * decay);
+    o.connect(g).connect(out); o.start(t); o.stop(t + d * decay + 0.02);
+  });
+}
+// an original melody: chord tones over Am - F - C - G, two seconds per chord
+const CHORDS = [[57, 60, 64, 69, 72, 76], [53, 57, 60, 65, 69, 72], [55, 60, 64, 67, 72, 76], [55, 59, 62, 67, 71, 74]];
+const PATTERN = [0, 2, 4, 3, 5, 4, 2, 3];
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+function bounceNote() {
+  const chord = CHORDS[Math.floor(time / 2) % 4];
+  const m = chord[PATTERN[noteIx++ % PATTERN.length]];
+  window.__sfx.push([time, 'bounce', m]);
+  const f = mtof(m);
+  tone([[f, 0.5, 0.7], [f * 3.93, 0.12, 0.12], [f * 9.2, 0.04, 0.05]], 0.6, 1);
+}
+let lastBreak = -1, cascade = 0;
+function breakChime() {
+  if (time - lastBreak > 0.25) cascade = 0;
+  cascade++;
+  const PENTA = [0, 2, 4, 7, 9];
+  const step = Math.min(cascade, 40);
+  const m = 81 + PENTA[step % 5] + 12 * Math.floor(step / 5) % 24;
+  window.__sfx.push([time, 'break', m, cascade]);
+  if (time - lastBreak < 0.03) return;
+  lastBreak = time;
+  tone([[mtof(m), 0.25, 0.16], [mtof(m) * 2.76, 0.06, 0.06]], 0.35, 1);
+}
+
+// ---- simulation ----
+function spawnSparks(x, y, hue, n, spd, size, rainbow) {
+  for (let j = 0; j < n && sparks.length < 2500; j++) {
+    const a = rnd() * TAU, s = spd * (0.3 + rnd());
+    sparks.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+                  hue: rainbow ? rnd() * 360 : hue, life: 0.5 + rnd() * (rainbow ? 1.8 : 0.7),
+                  size: (size || 1.6) * (0.6 + rnd() * 0.8) });
+  }
+}
+
+function step(dt) {
+  time += dt;
+  const behind = ((N - k) - targetLeft(time)) / N;
+  const want = Math.min(1.7, Math.max(0.6, Math.exp(behind * 5)));
+  widthMul += (want - widthMul) * (1 - Math.exp(-dt * 0.8));
+  const rk = k < N ? rings[k].r : rings[N - 1].r;
+  ball.vy += G * rk * dt;
+  ball.x += ball.vx * dt; ball.y += ball.vy * dt;
+
+  if (k < N) {
+    let guard = 0;
+    while (k < N && guard++ < 400) {
+      const R = rings[k].r, rb = BALL_R * R;
+      const d = Math.hypot(ball.x, ball.y);
+      if (d + rb < R) break;
+      const ang = Math.atan2(ball.y, ball.x);
+      if (inGap(k, ang)) {
+        rings[k].broken = time;
+        spawnSparks(ball.x, ball.y, hueOf(k), 3, 0.6 * R);
+        breakChime();
+        // keep the look steady as the world grows
+        ball.vx *= Q; ball.vy *= Q;
+        k++;
+        if (k === N) {
+          done = time;
+          window.__sfx.push([time, 'finale', 0]);
+          spawnSparks(0, 0, 0, 900, 2.2 * R, 3.2, true);
+          for (let w = 0; w < 3; w++) waves.push({ t0: time + w * 0.16, hue: (hueOf(N - 1) + w * 120) % 360 });
+        }
+      } else {
+        const nx = ball.x / d, ny = ball.y / d;
+        ball.x = nx * (R - rb); ball.y = ny * (R - rb);
+        const vn = ball.vx * nx + ball.vy * ny;
+        if (vn > 0) {
+          ball.vx -= 2 * vn * nx; ball.vy -= 2 * vn * ny;
+          // keep the energy lively but steady
+          const sp = Math.hypot(ball.vx, ball.vy), want = SPEED * R;
+          const f = 1 + (want / sp - 1) * 0.5;
+          ball.vx *= f; ball.vy *= f;
+          spawnSparks(ball.x, ball.y, hueOf(k), 6, 0.35 * R);
+          bounceNote();
+        }
+        break;
+      }
+    }
+  }
+
+  for (const s of sparks) {
+    s.x += s.vx * dt; s.y += s.vy * dt; s.vx *= Math.exp(-dt * 1.5); s.vy *= Math.exp(-dt * 1.5);
+    s.life -= dt;
+  }
+  for (let j = sparks.length - 1; j >= 0; j--) if (sparks[j].life <= 0) sparks.splice(j, 1);
+
+  // camera keeps the current inner ring at a fixed size on screen
+  const target = RS / (k < N ? rings[k].r : rings[N - 1].r * 1.02);
+  zoom += (target - zoom) * (1 - Math.exp(-dt * 5));
+}
+
+// ---- drawing ----
+function draw() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+  const maxR = Math.hypot(W, H) / 2 + 4;
+
+  // rings, outermost first
+  for (let i = N - 1; i >= 0; i--) {
+    const g = rings[i];
+    let alpha = 1;
+    if (g.broken >= 0) { alpha = 1 - (time - g.broken) / 0.35; if (alpha <= 0) continue; }
+    const rad = g.r * zoom;
+    if (rad > maxR + 2) continue;
+    const spacing = rad * (Q - 1);
+    const c = gapCenter(i), w = gapWidth(i);
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = `hsl(${hueOf(i)},90%,${lightOf(i)}%)`;
+    ctx.lineWidth = Math.max(0.35, spacing * 0.62);
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, c + w / 2, c - w / 2 + TAU);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // inner disc with the counter
+  if (k < N) {
+    const rad = rings[k].r * zoom - 1;
+    const dg = ctx.createRadialGradient(cx, cy - rad * 0.3, rad * 0.1, cx, cy, rad);
+    dg.addColorStop(0, '#1d1230'); dg.addColorStop(1, '#07040d');
+    ctx.fillStyle = dg;
+    ctx.beginPath(); ctx.arc(cx, cy, rad, 0, TAU); ctx.fill();
+    ctx.save();
+    ctx.shadowColor = `hsl(${hueOf(k)},100%,65%)`; ctx.shadowBlur = 18;
+    ctx.strokeStyle = `hsla(${hueOf(k)},100%,75%,0.8)`; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx, cy, rad, 0, TAU); ctx.stroke();
+    ctx.restore();
+  }
+  const shown = N - k;
+  const since = done >= 0 ? time - done : -1;
+  const fade = since < 0 ? 1 : Math.max(0, 1 - Math.max(0, since - 2) / 1.2);
+  const pulse = since < 0 ? 1 : 1 + 0.35 * Math.exp(-since * 3) * Math.cos(since * 14);
+  if (fade > 0) {
+    ctx.save();
+    ctx.globalAlpha = fade;
+    ctx.fillStyle = '#fff';
+    ctx.font = `800 ${Math.round(RS * 0.5 * pulse)}px system-ui, -apple-system, 'Segoe UI', sans-serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 10;
+    ctx.fillText(String(shown), cx, cy + RS * 0.02);
+    ctx.restore();
+  }
+
+  // finale shockwaves
+  ctx.globalCompositeOperation = 'lighter';
+  for (const w of waves) {
+    const u = (time - w.t0) / 1.4;
+    if (u < 0 || u > 1) continue;
+    const rad = RS + (maxR * 1.1 - RS) * (1 - Math.pow(1 - u, 2.2));
+    ctx.save();
+    ctx.shadowColor = `hsl(${w.hue},100%,60%)`; ctx.shadowBlur = 30;
+    ctx.strokeStyle = `hsla(${w.hue},100%,65%,${1 - u})`;
+    ctx.lineWidth = 14 * (1 - u) + 1;
+    ctx.beginPath(); ctx.arc(cx, cy, rad, 0, TAU); ctx.stroke();
+    ctx.restore();
+  }
+  // sparks
+  for (const s of sparks) {
+    ctx.fillStyle = `hsla(${s.hue},100%,70%,${Math.min(1, s.life * 1.6)})`;
+    const x = cx + s.x * zoom, y = cy + s.y * zoom;
+    ctx.beginPath(); ctx.arc(x, y, s.size, 0, TAU); ctx.fill();
+  }
+
+  // comet ball
+  const tr = ball.trail;
+  for (let j = 1; j < tr.length; j++) {
+    const f = j / tr.length;
+    ctx.strokeStyle = `rgba(255,255,255,${0.7 * f})`;
+    ctx.lineWidth = BALL_R * RS * 2 * f;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx + tr[j - 1][0] * zoom, cy + tr[j - 1][1] * zoom);
+    ctx.lineTo(cx + tr[j][0] * zoom, cy + tr[j][1] * zoom);
+    ctx.stroke();
+  }
+  const bx = cx + ball.x * zoom, by = cy + ball.y * zoom, br = BALL_R * RS;
+  const bg = ctx.createRadialGradient(bx, by, 0, bx, by, br * 3);
+  bg.addColorStop(0, 'rgba(255,255,255,0.9)'); bg.addColorStop(0.35, 'rgba(255,255,255,0.35)');
+  bg.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = bg; ctx.beginPath(); ctx.arc(bx, by, br * 3, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(bx, by, br, 0, TAU); ctx.fill();
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  for (let i = 0; i < 6; i++) step(dt / 6);
+  ball.trail.push([ball.x, ball.y]);
+  if (ball.trail.length > 12) ball.trail.shift();
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
